@@ -1,12 +1,11 @@
-// Procedural WebAudio sound: a warm ambient pad under soft pentatonic
-// chimes. No audio files, everything synthesised, started on first gesture.
+// Procedural WebAudio: a warm ambient pad under soft pentatonic chimes.
+// No audio files anywhere; everything is synthesised on first gesture.
 
 export class SoundBank {
   constructor() {
     this.ctx = null;
-    this.enabled = true;
     this.master = null;
-    this.padNodes = null;
+    this.enabled = true;
   }
 
   ensure() {
@@ -37,13 +36,13 @@ export class SoundBank {
     const ctx = this.ctx;
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.value = 720;
+    filter.frequency.value = 700;
     const gain = ctx.createGain();
-    gain.gain.value = 0.045;
+    gain.gain.value = 0.042;
     filter.connect(gain);
     gain.connect(this.master);
-    // A warm A-major-ish bed: A2 E3 C#4, slow breathing via LFO on the filter.
-    for (const [freq, type] of [[110, 'triangle'], [164.8, 'sine'], [277.2, 'sine']]) {
+    // A-major bed (A2, E3, C#4) with slow filter breathing.
+    for (const [freq, type] of [[110, 'triangle'], [164.81, 'sine'], [277.18, 'sine']]) {
       const osc = ctx.createOscillator();
       osc.type = type;
       osc.frequency.value = freq;
@@ -54,11 +53,10 @@ export class SoundBank {
     const lfo = ctx.createOscillator();
     lfo.frequency.value = 0.07;
     const lfoGain = ctx.createGain();
-    lfoGain.gain.value = 260;
+    lfoGain.gain.value = 250;
     lfo.connect(lfoGain);
     lfoGain.connect(filter.frequency);
     lfo.start();
-    this.padNodes = { filter, gain };
   }
 
   tone(freq, { at = 0, dur = 0.5, type = 'sine', vol = 0.16, glide = null } = {}) {
@@ -79,7 +77,7 @@ export class SoundBank {
     osc.stop(t0 + dur + 0.05);
   }
 
-  // Pentatonic chime that climbs with each difference found.
+  // Pentatonic chime climbing one step per difference found.
   found(step = 0) {
     const scale = [523.25, 587.33, 659.25, 783.99, 880, 1046.5, 1174.66];
     const base = scale[Math.min(step, scale.length - 1)];

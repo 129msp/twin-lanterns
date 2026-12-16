@@ -1,11 +1,11 @@
-// The Twin Lanterns — game state, rendering, input and shot modes.
-// Two panels show the same scene; the right one carries seven differences.
-// Find them all to relight the festival, chapter by chapter.
+// The Twin Lanterns — state, rendering, input, map, overlays, shot modes.
+// Two panels show one scene; the right carries seven differences. Find them
+// all, chapter by chapter, to bring the second lantern home.
 
 import { scenesA } from './scenes1.js';
 import { scenesB } from './scenes2.js';
 import { SoundBank } from './audio.js';
-import { W, H, lantern, roundRect, glow } from './art.js';
+import { W, H, lantern, glow, roundRect } from './art.js';
 import { TAU, clamp } from './rng.js';
 
 const LEVELS = [...scenesA, ...scenesB];
@@ -15,35 +15,36 @@ const PANEL = { leftX: 24, rightX: 656, y: 24 };
 const sound = new SoundBank();
 
 const el = {
-  found: document.getElementById('foundCount'),
-  timer: document.getElementById('timer'),
-  score: document.getElementById('score'),
+  found: document.getElementById('foundVal'),
+  time: document.getElementById('timeVal'),
+  score: document.getElementById('scoreVal'),
   hintBtn: document.getElementById('hintBtn'),
   mapBtn: document.getElementById('mapBtn'),
   soundBtn: document.getElementById('soundBtn'),
-  levelName: document.getElementById('levelName'),
+  chapterNo: document.getElementById('chapterNo'),
+  chapterName: document.getElementById('chapterName'),
   dots: document.getElementById('dots'),
   message: document.getElementById('message'),
 };
 
 const state = {
-  mode: 'play',            // play | map | complete
+  mode: 'play',          // play | map | complete
   level: 0,
   found: new Set(),
   hints: 3,
   score: 0,
   mistakes: 0,
-  startedAt: performance.now(),
   elapsed: 0,
   penalty: 0,
-  hintPulse: null,         // {index, until}
-  missMark: null,          // {x, y, panel, until}
+  startedAt: performance.now(),
+  frozen: false,
+  hintPulse: null,       // {index, until}
+  missMark: null,        // {panel, x, y, until}
   shakeUntil: 0,
   sparkles: [],
   unlocked: 1,
   stars: {},
-  frozen: false,           // shot modes freeze the clock
-  buttons: [],             // clickable rects drawn this frame {x,y,w,h,action}
+  buttons: [],           // canvas buttons drawn this frame
 };
 
 function saveProgress() {
@@ -62,12 +63,10 @@ function loadProgress() {
     state.unlocked = clamp(data.unlocked || 1, 1, LEVELS.length);
     state.stars = data.stars || {};
     state.score = data.score || 0;
-  } catch { /* ignore */ }
+  } catch { /* ignore corrupt saves */ }
 }
 
-// ---- panel prerendering -------------------------------------------------
-// Scenes are rich; render each panel once to an offscreen canvas and blit
-// it every frame, drawing only animated overlays (markers, sparkles) live.
+// Panels are rich; render once per level to offscreen canvases and blit.
 let panelCache = { left: null, right: null, level: -1 };
 
 function renderPanel(levelIndex, variant) {
@@ -75,7 +74,6 @@ function renderPanel(levelIndex, variant) {
   c.width = W; c.height = H;
   const g = c.getContext('2d');
   LEVELS[levelIndex].draw(g, variant);
-  // inner frame line
   g.strokeStyle = 'rgba(255,233,189,.35)';
   g.lineWidth = 3;
   g.strokeRect(1.5, 1.5, W - 3, H - 3);
@@ -92,12 +90,8 @@ function ensurePanels() {
   };
 }
 
-// ---- HUD -----------------------------------------------------------------
-function fmtTime(sec) {
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
-  return `${m}:${String(s).padStart(2, '0')}`;
-}
+const fmtTime = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
+const say = (html) => { el.message.innerHTML = html; };
 
 function syncHud() {
   const level = LEVELS[state.level];
@@ -105,19 +99,17 @@ function syncHud() {
   el.score.textContent = state.score.toLocaleString('en-US');
   el.hintBtn.textContent = `💡 Hint · ${state.hints}`;
   el.hintBtn.disabled = state.hints <= 0 || state.mode !== 'play';
-  el.levelName.innerHTML = `<span class="chapter">${level.chapter}</span>${level.name}`;
+  el.chapterNo.textContent = level.chapter;
+  el.chapterName.textContent = level.name;
   el.dots.innerHTML = '';
   level.diffs.forEach((_, i) => {
     const d = document.createElement('div');
-    d.className = 'dot' + (state.found.has(i) ? ' found' : '');
+    d.className = 'dot' + (state.found.has(i) ? ' on' : '');
     el.dots.appendChild(d);
   });
 }
 
-function say(html) { el.message.innerHTML = html; }
-
-// ---- level flow ------------------------------------------------------------
-function startLevel(index, { keepScore = true } = {}) {
+function startLevel(index) {
   state.level = clamp(index, 0, LEVELS.length - 1);
   state.found = new Set();
   state.hints = 3;
@@ -129,10 +121,8 @@ function startLevel(index, { keepScore = true } = {}) {
   state.missMark = null;
   state.sparkles = [];
   state.mode = 'play';
-  if (!keepScore) state.score = 0;
   panelCache.level = -1;
-  const level = LEVELS[state.level];
-  say(level.story);
+  say(LEVELS[state.level].story);
   syncHud();
 }
 
@@ -147,12 +137,11 @@ function completeLevel() {
   state.mode = 'complete';
   const bonus = Math.max(0, 600 - Math.floor(state.elapsed + state.penalty) * 2);
   state.score += bonus;
-  const stars = levelStars();
-  state.stars[state.level] = Math.max(state.stars[state.level] || 0, stars);
+  state.stars[state.level] = Math.max(state.stars[state.level] || 0, levelStars());
   state.unlocked = Math.max(state.unlocked, Math.min(LEVELS.length, state.level + 2));
   saveProgress();
   sound.complete();
-  for (let i = 0; i < 90; i++) spawnSparkle(Math.random() * 1280, 120 + Math.random() * 380, true);
+  for (let i = 0; i < 90; i++) spawnSparkle(Math.random() * 1280, 110 + Math.random() * 400, true);
   say(state.level === LEVELS.length - 1
     ? 'Both lanterns burn together again. <b>The festival is whole.</b>'
     : `Chapter complete — time bonus <b>+${bonus}</b>. The trail continues.`);
@@ -162,16 +151,15 @@ function completeLevel() {
 function spawnSparkle(x, y, big = false) {
   state.sparkles.push({
     x, y,
-    vx: (Math.random() - 0.5) * (big ? 130 : 70),
-    vy: -30 - Math.random() * (big ? 130 : 80),
+    vx: (Math.random() - 0.5) * (big ? 140 : 76),
+    vy: -34 - Math.random() * (big ? 140 : 86),
     born: performance.now(),
     life: 900 + Math.random() * 900,
     r: big ? 2.6 + Math.random() * 2.6 : 1.8 + Math.random() * 2,
-    hue: ['#ffd98a', '#ff9db0', '#a8e8b0', '#fff3cf'][Math.floor(Math.random() * 4)],
+    colour: ['#ffd98a', '#ff9db0', '#a8e8b0', '#fff3cf'][Math.floor(Math.random() * 4)],
   });
 }
 
-// ---- input -----------------------------------------------------------------
 function canvasPoint(evt) {
   const rect = canvas.getBoundingClientRect();
   return {
@@ -218,11 +206,10 @@ function onClick(evt) {
     for (const ox of [PANEL.leftX, PANEL.rightX]) {
       for (let i = 0; i < 16; i++) spawnSparkle(ox + d.x, PANEL.y + d.y);
     }
-    say(`Found — <b>${d.label}</b>. ${level.diffs.length - state.found.size} to go.`);
+    const left = level.diffs.length - state.found.size;
+    say(left > 0 ? `Found — <b>${d.label}</b>. ${left} to go.` : `Found — <b>${d.label}</b>. That is all seven!`);
     syncHud();
-    if (state.found.size === level.diffs.length) {
-      setTimeout(completeLevel, 650);
-    }
+    if (left === 0) setTimeout(completeLevel, 650);
   } else {
     state.mistakes++;
     state.penalty += 5;
@@ -251,7 +238,11 @@ function useHint() {
 
 canvas.addEventListener('click', onClick);
 el.hintBtn.addEventListener('click', useHint);
-el.mapBtn.addEventListener('click', () => { sound.ensure(); sound.click(); state.mode = state.mode === 'map' ? 'play' : 'map'; });
+el.mapBtn.addEventListener('click', () => {
+  sound.ensure(); sound.click();
+  state.mode = state.mode === 'map' ? 'play' : 'map';
+  syncHud();
+});
 el.soundBtn.addEventListener('click', () => {
   sound.ensure();
   sound.setEnabled(!sound.enabled);
@@ -260,41 +251,38 @@ el.soundBtn.addEventListener('click', () => {
 window.addEventListener('keydown', (evt) => {
   const key = evt.key.toLowerCase();
   if (key === 'h') useHint();
-  else if (key === 'm' || key === 'escape') state.mode = state.mode === 'map' ? 'play' : 'map';
+  else if (key === 'm' || key === 'escape') { state.mode = state.mode === 'map' ? 'play' : 'map'; syncHud(); }
   else if (key === 'r') startLevel(state.level);
   else if (key === 'arrowright' && state.level + 1 < state.unlocked) startLevel(state.level + 1);
   else if (key === 'arrowleft' && state.level > 0) startLevel(state.level - 1);
   else if (key === 'enter' && state.mode === 'complete') {
     if (state.level + 1 < LEVELS.length) startLevel(state.level + 1);
-    else state.mode = 'map';
+    else { state.mode = 'map'; syncHud(); }
   }
 });
 
-// ---- drawing -----------------------------------------------------------------
-function drawMarker(x, y, t, colour = '#ffd98a') {
+function drawMarker(x, y, t) {
   const pulse = 1 + Math.sin(t / 280) * 0.07;
   ctx.save();
   ctx.translate(x, y);
   ctx.scale(pulse, pulse);
-  ctx.strokeStyle = colour;
+  ctx.strokeStyle = '#ffd98a';
   ctx.lineWidth = 4;
   ctx.shadowColor = 'rgba(255,184,77,.9)';
   ctx.shadowBlur = 14;
-  ctx.beginPath(); ctx.arc(0, 0, 35, 0, TAU); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, 38, 0, TAU); ctx.stroke();
   ctx.shadowBlur = 0;
   ctx.strokeStyle = 'rgba(255,243,207,.95)';
   ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.arc(0, 0, 29, 0, TAU); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, 32, 0, TAU); ctx.stroke();
   ctx.restore();
 }
 
 function drawPlay(t) {
   ensurePanels();
-  const shake = performance.now() < state.shakeUntil
-    ? Math.sin(performance.now() / 22) * 5 : 0;
+  const shake = performance.now() < state.shakeUntil ? Math.sin(performance.now() / 22) * 5 : 0;
   ctx.save();
   ctx.translate(shake, 0);
-  // panel backings
   for (const ox of [PANEL.leftX, PANEL.rightX]) {
     ctx.fillStyle = 'rgba(10,8,28,.55)';
     roundRect(ctx, ox - 7, PANEL.y - 7, W + 14, H + 14, 14);
@@ -302,8 +290,7 @@ function drawPlay(t) {
   }
   ctx.drawImage(panelCache.left, PANEL.leftX, PANEL.y);
   ctx.drawImage(panelCache.right, PANEL.rightX, PANEL.y);
-  // centre divider lanterns
-  lantern(ctx, 640, 150, 17, '#ffb84d');
+  lantern(ctx, 640, 150, 17, '#ffb35c');
   lantern(ctx, 640, 320, 13, '#ff9db0');
   lantern(ctx, 640, 490, 17, '#ffd98a');
   const level = LEVELS[state.level];
@@ -314,7 +301,7 @@ function drawPlay(t) {
   }
   if (state.hintPulse && performance.now() < state.hintPulse.until) {
     const d = level.diffs[state.hintPulse.index];
-    const grow = 34 + Math.sin(t / 160) * 12;
+    const grow = 36 + Math.sin(t / 160) * 12;
     for (const ox of [PANEL.leftX, PANEL.rightX]) {
       ctx.strokeStyle = 'rgba(168,232,176,.95)';
       ctx.lineWidth = 4;
@@ -339,7 +326,7 @@ function drawPlay(t) {
 function drawButton(x, y, w, h, label, action, primary = true) {
   ctx.save();
   const g = ctx.createLinearGradient(0, y, 0, y + h);
-  if (primary) { g.addColorStop(0, '#ffd98a'); g.addColorStop(1, '#f5b84e'); }
+  if (primary) { g.addColorStop(0, '#ffd98a'); g.addColorStop(1, '#f2a94e'); }
   else { g.addColorStop(0, 'rgba(255,240,214,.16)'); g.addColorStop(1, 'rgba(255,240,214,.08)'); }
   ctx.fillStyle = g;
   roundRect(ctx, x, y, w, h, h / 2);
@@ -366,20 +353,19 @@ function drawMap(t) {
   dimBackground();
   ctx.save();
   ctx.fillStyle = 'rgba(26,22,54,.96)';
-  roundRect(ctx, 150, 56, 980, 528, 22); ctx.fill();
+  roundRect(ctx, 150, 52, 980, 536, 22); ctx.fill();
   ctx.strokeStyle = 'rgba(255,214,150,.45)'; ctx.lineWidth = 2;
-  roundRect(ctx, 150, 56, 980, 528, 22); ctx.stroke();
+  roundRect(ctx, 150, 52, 980, 536, 22); ctx.stroke();
   ctx.fillStyle = '#ffe9bd';
   ctx.font = '700 34px Georgia, serif';
   ctx.textAlign = 'center';
-  ctx.fillText('The Festival Trail', 640, 116);
-  ctx.fillStyle = '#b9b3d9';
+  ctx.fillText('The Festival Trail', 640, 112);
+  ctx.fillStyle = '#b9b3e6';
   ctx.font = '15px "Segoe UI", system-ui, sans-serif';
-  ctx.fillText('Follow the twin lanterns through eight chapters. Click a lit lantern to play.', 640, 146);
-  // winding path
+  ctx.fillText('Follow the twin lanterns through eight chapters. Click a lit lantern to play.', 640, 142);
   const nodes = LEVELS.map((_, i) => ({
     x: 262 + (i % 4) * 252 + (Math.floor(i / 4) % 2 ? 30 : -10),
-    y: 232 + Math.floor(i / 4) * 180 + (i % 2 ? 24 : -12),
+    y: 228 + Math.floor(i / 4) * 182 + (i % 2 ? 24 : -12),
   }));
   ctx.strokeStyle = 'rgba(255,214,150,.4)';
   ctx.lineWidth = 4; ctx.setLineDash([3, 13]); ctx.lineCap = 'round';
@@ -396,26 +382,23 @@ function drawMap(t) {
   nodes.forEach((n, i) => {
     const unlocked = i < state.unlocked;
     const done = (state.stars[i] || 0) > 0;
-    glow(ctx, n.x, n.y - 18, 58, unlocked ? '#ffb84d' : '#5a5588', unlocked ? 0.55 : 0.25);
-    lantern(ctx, n.x, n.y - 18, 27, unlocked ? (done ? '#ffb84d' : '#ff9db0') : '#6e6898', unlocked);
-    ctx.fillStyle = unlocked ? '#ffe9bd' : '#8f89b8';
+    glow(ctx, n.x, n.y - 18, 58, unlocked ? '#ffb35c' : '#5a5588', unlocked ? 0.55 : 0.25);
+    lantern(ctx, n.x, n.y - 18, 27, unlocked ? (done ? '#ffb35c' : '#ff9db0') : '#6e6898', unlocked);
+    ctx.fillStyle = unlocked ? '#ffe9bd' : '#8f89c4';
     ctx.font = '700 16px Georgia, serif';
     ctx.fillText(LEVELS[i].name.replace(/^The /, ''), n.x, n.y + 42);
     ctx.font = '13px "Segoe UI", system-ui, sans-serif';
-    ctx.fillStyle = '#b9b3d9';
+    ctx.fillStyle = '#b9b3e6';
     ctx.fillText(unlocked ? LEVELS[i].chapter : '🔒 locked', n.x, n.y + 63);
     const stars = state.stars[i] || 0;
     ctx.font = '17px "Segoe UI", system-ui, sans-serif';
     ctx.fillStyle = '#ffd98a';
     ctx.fillText('★'.repeat(stars) + '☆'.repeat(3 - stars), n.x, n.y + 86);
     if (unlocked) {
-      state.buttons.push({
-        x: n.x - 92, y: n.y - 66, w: 184, h: 158,
-        action: () => startLevel(i),
-      });
+      state.buttons.push({ x: n.x - 92, y: n.y - 66, w: 184, h: 158, action: () => startLevel(i) });
     }
   });
-  drawButton(560, 526, 160, 44, 'Back to game', () => { state.mode = 'play'; }, false);
+  drawButton(560, 524, 160, 44, 'Back to game', () => { state.mode = 'play'; syncHud(); }, false);
   ctx.restore();
 }
 
@@ -426,12 +409,12 @@ function drawComplete(t) {
   const last = state.level === LEVELS.length - 1;
   ctx.save();
   ctx.fillStyle = 'rgba(26,22,54,.97)';
-  roundRect(ctx, 390, 108, 500, 424, 24); ctx.fill();
+  roundRect(ctx, 390, 104, 500, 432, 24); ctx.fill();
   ctx.strokeStyle = 'rgba(255,214,150,.55)'; ctx.lineWidth = 2;
-  roundRect(ctx, 390, 108, 500, 424, 24); ctx.stroke();
-  lantern(ctx, 560, 196, 30, '#ffb84d');
-  lantern(ctx, 720, 196, 30, '#ff9db0');
-  glow(ctx, 640, 196, 110, '#ffca7a', 0.4);
+  roundRect(ctx, 390, 104, 500, 432, 24); ctx.stroke();
+  glow(ctx, 640, 194, 115, '#ffca7a', 0.4);
+  lantern(ctx, 560, 194, 30, '#ffb35c');
+  lantern(ctx, 720, 194, 30, '#ff9db0');
   ctx.fillStyle = '#ffe9bd';
   ctx.font = '700 32px Georgia, serif';
   ctx.textAlign = 'center';
@@ -449,14 +432,14 @@ function drawComplete(t) {
   ctx.shadowBlur = 18;
   ctx.fillText('★'.repeat(stars) + '☆'.repeat(3 - stars), 640, 428);
   ctx.shadowBlur = 0;
-  ctx.fillStyle = '#b9b3d9';
+  ctx.fillStyle = '#b9b3e6';
   ctx.font = '16px "Segoe UI", system-ui, sans-serif';
   ctx.fillText(
     `Time ${fmtTime(state.elapsed + state.penalty)} · Mistakes ${state.mistakes} · Score ${state.score.toLocaleString('en-US')}`,
     640, 466,
   );
   if (!last) drawButton(486, 486, 308, 50, `Next: ${LEVELS[state.level + 1].name} →`, () => startLevel(state.level + 1));
-  else drawButton(486, 486, 308, 50, 'Walk the trail again', () => { state.mode = 'map'; });
+  else drawButton(486, 486, 308, 50, 'Walk the trail again', () => { state.mode = 'map'; syncHud(); });
   ctx.restore();
 }
 
@@ -465,11 +448,11 @@ function drawSparkles(now) {
   for (const s of state.sparkles) {
     const age = (now - s.born) / 1000;
     const fade = 1 - (now - s.born) / s.life;
-    const x = s.x + s.vx * age;
-    const y = s.y + s.vy * age + 60 * age * age;
     ctx.globalAlpha = Math.max(0, fade);
-    ctx.fillStyle = s.hue;
-    ctx.beginPath(); ctx.arc(x, y, s.r, 0, TAU); ctx.fill();
+    ctx.fillStyle = s.colour;
+    ctx.beginPath();
+    ctx.arc(s.x + s.vx * age, s.y + s.vy * age + 60 * age * age, s.r, 0, TAU);
+    ctx.fill();
   }
   ctx.globalAlpha = 1;
 }
@@ -479,7 +462,7 @@ function frame(t) {
   if (state.mode === 'play' && !state.frozen) {
     state.elapsed = (performance.now() - state.startedAt) / 1000;
   }
-  el.timer.textContent = fmtTime(state.elapsed + state.penalty);
+  el.time.textContent = fmtTime(state.elapsed + state.penalty);
   ctx.clearRect(0, 0, 1280, 640);
   if (state.mode === 'map') drawMap(t);
   else if (state.mode === 'complete') drawComplete(t);
@@ -488,10 +471,10 @@ function frame(t) {
   requestAnimationFrame(frame);
 }
 
-// ---- shot modes & QA hooks ---------------------------------------------------
+// Deterministic screenshot presets: ?shot=play|harbor|cafe|observatory|
+// post|station|bakery|forest|map|complete
 function applyShotMode() {
-  const params = new URLSearchParams(location.search);
-  const shot = params.get('shot');
+  const shot = new URLSearchParams(location.search).get('shot');
   if (!shot) return false;
   state.frozen = true;
   const presets = {
@@ -532,7 +515,8 @@ function applyShotMode() {
   state.found = new Set(preset.found);
   state.elapsed = preset.elapsed;
   state.score = preset.score;
-  say(`Found — <b>${LEVELS[preset.level].diffs[preset.found[preset.found.length - 1]].label}</b>. ${7 - preset.found.length} to go.`);
+  const lastFound = LEVELS[preset.level].diffs[preset.found[preset.found.length - 1]];
+  say(`Found — <b>${lastFound.label}</b>. ${7 - preset.found.length} to go.`);
   syncHud();
   return true;
 }

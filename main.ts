@@ -1,10 +1,10 @@
 // The Twin Lanterns — entry hand-in program (Node 22, standard library only).
 //
-// The game itself is the static site under game/ (open game/index.html in a
-// desktop browser; it plays offline with no network requests). This program
-// hands it in: it copies game/ and screenshots/ beside this file into
-// /output and writes /output/dossier.json, the summary the judge reads,
-// using the vendored make.fun library in vendor/makefun-game.ts.
+// The game is the static site under game/ (open game/index.html in a desktop
+// browser; it plays offline with no network requests). This program hands it
+// in: it copies game/ and screenshots/ into /output and writes
+// /output/dossier.json, the summary the judge reads, using the vendored
+// make.fun library in vendor/makefun-game.ts.
 //
 // Local check:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 // Local play:   node serve.ts   then open http://localhost:8080
